@@ -245,6 +245,63 @@ describe("role-based navigation", () => {
     expect(dialog).not.toBeInTheDocument();
   });
 
+  it("shows an empty visit history panel so clinicians can find it before the first visit", async () => {
+    activeUser = doctor;
+    vi.mocked(api).mockImplementation(((path: string) => {
+      if (path === "/api/auth/me") return Promise.resolve(activeUser);
+      if (path === "/api/worklist") return Promise.resolve({ summary: worklist.summary, patients: [focusPatient] });
+      if (path === `/api/patients/${focusPatient.id}`) return Promise.resolve(focusPatient);
+      return Promise.reject(new Error(`Unexpected API request: ${path}`));
+    }) as typeof api);
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: focusPatient.full_name }));
+    expect(await screen.findByRole("heading", { name: "История приёмов" })).toBeInTheDocument();
+    expect(screen.getByText("Сохранённых записей о приёмах пока нет.")).toBeInTheDocument();
+    expect(screen.getByText("Неподписанные записи можно редактировать; изменения сохраняются в журнале аудита.")).toBeInTheDocument();
+  });
+
+  it("shows the visit history and lets a doctor edit an unsigned encounter", async () => {
+    activeUser = doctor;
+    const patientWithHistory: Patient = {
+      ...focusPatient,
+      encounters: [{
+        id: 91,
+        visit_date: "2025-12-01",
+        complaints: "Исходные жалобы",
+        conclusion: "Исходное заключение",
+        draft_conclusion: null,
+        signed: false,
+      }],
+    };
+    vi.mocked(api).mockImplementation(((path: string) => {
+      if (path === "/api/auth/me") return Promise.resolve(activeUser);
+      if (path === "/api/worklist") return Promise.resolve({ summary: worklist.summary, patients: [focusPatient] });
+      if (path === `/api/patients/${focusPatient.id}`) return Promise.resolve(patientWithHistory);
+      return Promise.reject(new Error(`Unexpected API request: ${path}`));
+    }) as typeof api);
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: focusPatient.full_name }));
+    expect(await screen.findByRole("heading", { name: "История приёмов" })).toBeInTheDocument();
+    expect(screen.getByText("Неподписанные записи можно редактировать; изменения сохраняются в журнале аудита.")).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: /Редактировать приём от/ }));
+
+    const dialog = await screen.findByRole("dialog", { name: "Редактировать приём" });
+    fireEvent.change(screen.getByLabelText("Дата приёма"), { target: { value: "2025-12-02" } });
+    fireEvent.change(screen.getByLabelText("Жалобы и осмотр"), { target: { value: "Обновлённые жалобы" } });
+    fireEvent.change(screen.getByLabelText("Заключение врача"), { target: { value: "Обновлённое заключение" } });
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
+
+    await waitFor(() => expect(patch).toHaveBeenCalledWith(`/api/patients/${focusPatient.id}/encounters/91`, {
+      visit_date: "2025-12-02",
+      complaints: "Обновлённые жалобы",
+      conclusion: "Обновлённое заключение",
+    }));
+    expect(dialog).not.toBeInTheDocument();
+    expect(await screen.findByText("Запись о приёме обновлена.")).toBeInTheDocument();
+  });
+
   it("lets a doctor edit a generated conclusion before saving the encounter", async () => {
     activeUser = doctor;
     vi.mocked(api).mockImplementation(((path: string) => {

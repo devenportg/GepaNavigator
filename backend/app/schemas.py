@@ -3,7 +3,7 @@ import unicodedata
 from datetime import date
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 Nosology = Literal["HCV", "HBV", "HDV", "MIXED"]
 FibrosisStage = Literal["F0", "F1", "F2", "F3", "F4"]
@@ -29,7 +29,18 @@ class TokenOut(BaseModel):
     user: UserOut
 
 
-class PatientIn(BaseModel):
+class StrictPatientInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_unknown_fields(cls, value):
+        if isinstance(value, dict) and set(value).difference(cls.model_fields):
+            raise ValueError("Запрос содержит неподдерживаемые поля")
+        return value
+
+
+class PatientIn(StrictPatientInput):
     full_name: str = Field(min_length=3, max_length=160)
     birth_date: date
     sex: Literal["M", "F"] = "M"
@@ -104,7 +115,7 @@ class PatientIn(BaseModel):
         return value
 
 
-class PatientPatch(BaseModel):
+class PatientPatch(StrictPatientInput):
     fibrosis_stage: FibrosisStage | None = None
     cirrhosis: bool | None = None
     genotype: str | None = Field(default=None, max_length=20)

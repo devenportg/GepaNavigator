@@ -815,7 +815,8 @@ function PatientCard({ patientId, user, onClose }: { patientId: number; user: Us
     </div>;
   }
 
-  const encounterSavedToday = patient.encounters?.some((visit) => visit.visit_date.slice(0, 10) === localDateInput()) ?? false;
+  const encounterHistory = patient.encounters ?? [];
+  const encounterSavedToday = encounterHistory.some((visit) => visit.visit_date.slice(0, 10) === localDateInput());
   const openPlanItems = patient.plan.filter((item) => item.status === "PLANNED" || item.status === "OVERDUE").length;
 
   return (
@@ -903,24 +904,26 @@ function PatientCard({ patientId, user, onClose }: { patientId: number; user: Us
             <p>Текст выше доступен для редактирования. При сохранении будет записан и исходный вариант, и проверенный врачом текст; подпись не ставится автоматически.</p></div>}
         </section>}
 
-        {patient.encounters && patient.encounters.length > 0 && <section className="drawer-section history-section">
-          <div className="section-heading"><div><p className="eyebrow">Хронология</p><h3>История приёмов</h3></div><span className="section-count">{patient.encounters.length}</span></div>
-          <div className="timeline">{patient.encounters.map((visit) => <article key={visit.id} className="timeline-item">
-            <span className="timeline-dot" /><div className="timeline-content">
-              <div className="timeline-header"><time>{fmtDate(visit.visit_date)}</time>
-                {!visit.signed && canEncounter && <div className="timeline-actions">
-                  <button type="button" className="button button-small button-quiet" disabled={busy}
-                    aria-label={`Редактировать приём от ${fmtDate(visit.visit_date)}`} onClick={() => openEncounterEdit(visit)}>Изменить</button>
-                  <button type="button" className="button button-small button-quiet button-danger-quiet" disabled={busy}
-                    aria-label={`Удалить приём от ${fmtDate(visit.visit_date)}`} onClick={() => void deleteEncounter(visit)}>Удалить</button>
-                </div>}
+        {(canEncounter || encounterHistory.length > 0) && <section className="drawer-section history-section">
+          <div className="section-heading"><div><p className="eyebrow">Хронология</p><h3>История приёмов</h3></div><span className="section-count">{encounterHistory.length}</span></div>
+          {canEncounter && <p className="field-hint history-edit-note">Неподписанные записи можно редактировать; изменения сохраняются в журнале аудита.</p>}
+          {encounterHistory.length === 0 ? <p className="history-empty">Сохранённых записей о приёмах пока нет.</p> :
+            <div className="timeline">{encounterHistory.map((visit) => <article key={visit.id} className="timeline-item">
+              <span className="timeline-dot" /><div className="timeline-content">
+                <div className="timeline-header"><time>{fmtDate(visit.visit_date)}</time>
+                  {!visit.signed && canEncounter && <div className="timeline-actions">
+                    <button type="button" className="button button-small button-quiet" disabled={busy}
+                      aria-label={`Редактировать приём от ${fmtDate(visit.visit_date)}`} onClick={() => openEncounterEdit(visit)}>Редактировать</button>
+                    <button type="button" className="button button-small button-quiet button-danger-quiet" disabled={busy}
+                      aria-label={`Удалить приём от ${fmtDate(visit.visit_date)}`} onClick={() => void deleteEncounter(visit)}>Удалить</button>
+                  </div>}
+                </div>
+                {visit.complaints && <div className="history-conclusion"><b>Жалобы и осмотр</b><p>{visit.complaints}</p></div>}
+                {visit.conclusion && <div className="history-conclusion"><b>Заключение врача</b><p>{visit.conclusion}</p></div>}
+                {visit.draft_conclusion && <details className="history-source"><summary>Исходный черновик</summary><p>{visit.draft_conclusion}</p></details>}
+                {visit.signed && <span className="unsigned-tag">Подписан</span>}
               </div>
-              {visit.complaints && <div className="history-conclusion"><b>Жалобы и осмотр</b><p>{visit.complaints}</p></div>}
-              {visit.conclusion && <div className="history-conclusion"><b>Заключение врача</b><p>{visit.conclusion}</p></div>}
-              {visit.draft_conclusion && <details className="history-source"><summary>Исходный черновик</summary><p>{visit.draft_conclusion}</p></details>}
-              {visit.signed && <span className="unsigned-tag">Подписан</span>}
-            </div>
-          </article>)}</div>
+            </article>)}</div>}
         </section>}
       </aside>
 

@@ -291,6 +291,8 @@ textarea { min-height: 92px; resize: vertical; line-height: 1.55; }
 .draft-label { display: flex; align-items: center; gap: 7px; color: #65598a; font-size: var(--type-size-9); font-weight: 800; text-transform: uppercase; letter-spacing: .04em; }
 .draft-label .icon { width: 14px; height: 14px; }
 .draft-card p { margin: 8px 0 0; color: #59667a; font-size: var(--type-size-11); line-height: 1.6; }
+.history-edit-note { margin: -4px 0 0; }
+.history-empty { margin: 14px 0 0; padding: 13px 14px; color: #72858b; background: #f6f9f9; border: 1px solid #e5eeee; border-radius: 10px; font-size: var(--type-size-10); }
 .timeline { margin-top: 14px; }
 .timeline-item { position: relative; display: flex; gap: 12px; padding: 0 0 17px 2px; }
 .timeline-item:not(:last-child)::after { position: absolute; top: 14px; bottom: 0; left: 6px; width: 1px; content: ''; background: #dce9e7; }

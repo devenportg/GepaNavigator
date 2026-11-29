@@ -55,6 +55,33 @@ def test_create_patient_generates_plan_and_welcome(client, doctor):
     assert any(n["kind"] == "WELCOME" and n["status"] == "QUEUED" for n in notes)
 
 
+def test_removed_identifier_is_rejected_for_patient_create_and_update(client, doctor):
+    create_payload = dict(
+        PATIENT,
+        full_name="Поле Идентификатора Отклонено",
+        oms="1600000000999923",
+        snils="12345678901",
+    )
+    rejected = client.post("/api/patients", json=create_payload, headers=doctor)
+    assert rejected.status_code == 422
+    assert "snils" not in rejected.text.lower()
+
+    patient = client.post(
+        "/api/patients",
+        json={key: value for key, value in create_payload.items() if key != "snils"},
+        headers=doctor,
+    ).json()
+    updated = client.patch(
+        f"/api/patients/{patient['id']}", json={"snils": "12345678901"}, headers=doctor
+    )
+    assert updated.status_code == 422
+    assert "snils" not in updated.text.lower()
+    detail = client.get(f"/api/patients/{patient['id']}", headers=doctor).json()
+    assert "snils" not in detail
+    schema = client.get("/openapi.json").json()["components"]["schemas"]["PatientIn"]["properties"]
+    assert "snils" not in schema
+
+
 def test_duplicate_patient_rejected(client, doctor):
     by_oms = dict(PATIENT, full_name="Ещё Один Пациент", birth_date="1992-02-03")
     assert client.post("/api/patients", json=by_oms, headers=doctor).status_code == 409
