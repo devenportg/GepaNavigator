@@ -43,7 +43,6 @@ const focusPatient: Patient = {
   sex: "M",
   phone: null,
   consent_notifications: false,
-  preferred_channel: "email",
   email: "patient@example.ru",
   diagnosis_code: "B18.2",
   nosology: "HCV",
@@ -127,7 +126,8 @@ describe("role-based navigation", () => {
     fireEvent.change(screen.getByLabelText("ФИО *"), { target: { value: "Тестовый Новый Пациент" } });
     fireEvent.change(screen.getByLabelText("Дата рождения *"), { target: { value: "1990-01-01" } });
     fireEvent.change(screen.getByLabelText("Пол *"), { target: { value: "F" } });
-    const consent = screen.getByLabelText("Получено согласие пациента");
+    fireEvent.change(screen.getByLabelText(/E-mail для уведомлений/), { target: { value: "new.patient@example.org" } });
+    const consent = screen.getByLabelText("Согласие на уведомления по e-mail");
     expect(consent).not.toBeChecked();
     fireEvent.click(consent);
 
@@ -136,7 +136,7 @@ describe("role-based navigation", () => {
       full_name: "Тестовый Новый Пациент",
       sex: "F",
       consent_notifications: true,
-      preferred_channel: "email",
+      email: "new.patient@example.org",
     })));
   });
 
@@ -147,7 +147,7 @@ describe("role-based navigation", () => {
     fireEvent.change(screen.getByLabelText("ФИО *"), { target: { value: "Пациент Без Согласия" } });
     fireEvent.change(screen.getByLabelText("Дата рождения *"), { target: { value: "1990-01-01" } });
     fireEvent.change(screen.getByLabelText("Пол *"), { target: { value: "M" } });
-    expect(screen.getByLabelText("Получено согласие пациента")).not.toBeChecked();
+    expect(screen.getByLabelText("Согласие на уведомления по e-mail")).not.toBeChecked();
 
     fireEvent.click(screen.getByRole("button", { name: "Создать пациента и план" }));
     await waitFor(() => expect(post).toHaveBeenCalledWith("/api/patients", expect.objectContaining({
@@ -188,6 +188,27 @@ describe("role-based navigation", () => {
     await waitFor(() => expect(screen.queryByRole("heading", { name: "Отметить событие выполненным" })).not.toBeInTheDocument());
     expect(document.activeElement).toBe(openDialogButton);
     expect(resultDialog).not.toBeInTheDocument();
+  });
+
+  it("lets the care team add a patient e-mail before recording consent", async () => {
+    activeUser = doctor;
+    const withoutEmail = { ...focusPatient, email: null, consent_notifications: false };
+    vi.mocked(api).mockImplementation(((path: string) => {
+      if (path === "/api/auth/me") return Promise.resolve(activeUser);
+      if (path === "/api/worklist") return Promise.resolve({ summary: worklist.summary, patients: [withoutEmail] });
+      if (path === `/api/patients/${focusPatient.id}`) return Promise.resolve(withoutEmail);
+      return Promise.reject(new Error(`Unexpected API request: ${path}`));
+    }) as typeof api);
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: focusPatient.full_name }));
+    const emailField = await screen.findByLabelText("E-mail пациента");
+    fireEvent.change(emailField, { target: { value: "new.patient@example.org" } });
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить e-mail" }));
+    await waitFor(() => expect(patch).toHaveBeenCalledWith(`/api/patients/${focusPatient.id}`, {
+      email: "new.patient@example.org",
+    }));
+    const consent = screen.getByRole("checkbox", { name: /Уведомления по e-mail/ });
+    expect(consent).toBeDisabled();
   });
 
   it("allows a doctor to edit a future planned event with an explicit reason", async () => {

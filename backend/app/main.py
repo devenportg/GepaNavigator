@@ -9,7 +9,7 @@ from sqlalchemy import inspect, or_, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from . import rules, services, yandexgpt
+from . import mailer, rules, services, yandexgpt
 from .config import settings
 from .db import Base, SessionLocal, engine, get_db
 from .models import AuditLog, CareTask, Encounter, Notification, Patient, PlanItem, User
@@ -18,6 +18,7 @@ from .schemas import (
     ConsentIn,
     EncounterDraftIn,
     EncounterIn,
+    EncounterUpdateIn,
     GisEventIn,
     LoginIn,
     PatientIn,
@@ -52,7 +53,7 @@ upgrade_audit_org_column()
 
 
 def upgrade_notification_channel():
-    """E-mail вместо Госуслуг/push: добавляем patients.email и переносим каналы."""
+    """Добавить адрес e-mail и зафиксировать единый канал доставки."""
     inspector = inspect(engine)
     tables = inspector.get_table_names()
     if "patients" not in tables:
@@ -64,15 +65,37 @@ def upgrade_notification_channel():
         if "notifications" in tables:
             connection.execute(
                 text("UPDATE patients SET preferred_channel = 'email' "
-                     "WHERE preferred_channel IS NULL OR preferred_channel NOT IN ('sms', 'email')")
+                     "WHERE preferred_channel IS NULL OR preferred_channel <> 'email'")
             )
             connection.execute(
                 text("UPDATE notifications SET channel = 'email' "
-                     "WHERE channel IS NULL OR channel NOT IN ('sms', 'email')")
+                     "WHERE channel IS NULL OR channel <> 'email'")
             )
 
 
 upgrade_notification_channel()
+
+
+def upgrade_notification_delivery_error():
+    """Add delivery diagnostics and mark undeliverable legacy queue entries."""
+    inspector = inspect(engine)
+    tables = inspector.get_table_names()
+    if "notifications" not in tables:
+        return
+    columns = {column["name"] for column in inspector.get_columns("notifications")}
+    with engine.begin() as connection:
+        if "delivery_error" not in columns:
+            connection.execute(text("ALTER TABLE notifications ADD COLUMN delivery_error VARCHAR(300)"))
+        if "patients" in tables:
+            connection.execute(text(
+                "UPDATE notifications SET status = 'SKIPPED_NO_EMAIL', "
+                "delivery_error = 'Адрес e-mail не указан' "
+                "WHERE status = 'QUEUED' AND patient_id IN "
+                "(SELECT id FROM patients WHERE email IS NULL OR TRIM(email) = '')"
+            ))
+
+
+upgrade_notification_delivery_error()
 
 
 def upgrade_remove_patient_snils():
@@ -229,7 +252,7 @@ def get_patient(patient_id: int, db: Session = Depends(get_db),
     d["encounters"] = [{
         "id": e.id, "visit_date": e.visit_date, "complaints": e.complaints,
         "conclusion": e.conclusion, "draft_conclusion": e.draft_conclusion, "signed": e.signed,
-    } for e in sorted(p.encounters, key=lambda x: x.visit_date, reverse=True)]
+    } for e in sorted(p.encounters, key=lambda x: (x.visit_date, x.id), reverse=True)]
     return d
 
 
@@ -241,8 +264,12 @@ def patch_patient(patient_id: int, body: PatientPatch, db: Session = Depends(get
         raise HTTPException(404, "Пациент не найден")
     ensure_patient_visible(p, user)
     updates = body.model_dump(exclude_none=True)
-    if user.role == "nurse" and set(updates) - {"phone", "consent_notifications", "preferred_channel"}:
+    if user.role == "nurse" and set(updates) - {"phone", "email", "consent_notifications"}:
         raise HTTPException(403, "Медицинские и статусные поля может менять только врач")
+    email_after = updates.get("email", p.email)
+    consent_after = updates.get("consent_notifications", p.consent_notifications)
+    if consent_after and not email_after:
+        raise HTTPException(422, "Для e-mail-уведомлений укажите адрес пациента")
     new_status = updates.get("status")
     terminal_statuses = {"DISCHARGED", "DECEASED"}
     if new_status is not None:
@@ -261,6 +288,7 @@ def patch_patient(patient_id: int, body: PatientPatch, db: Session = Depends(get
 
     for k, v in updates.items():
         setattr(p, k, v)
+    p.preferred_channel = "email"
     if updates.get("consent_notifications") is False:
         db.query(Notification).filter(
             Notification.patient_id == p.id, Notification.status == "QUEUED"
@@ -287,8 +315,10 @@ def set_consent(patient_id: int, body: ConsentIn, db: Session = Depends(get_db),
     if not p:
         raise HTTPException(404, "Пациент не найден")
     ensure_patient_visible(p, user)
+    if body.consent_notifications and not p.email:
+        raise HTTPException(422, "Для e-mail-уведомлений укажите адрес пациента")
     p.consent_notifications = body.consent_notifications
-    p.preferred_channel = body.preferred_channel
+    p.preferred_channel = "email"
     if not body.consent_notifications:
         # Do not leave queued communications eligible for delivery after consent is withdrawn.
         db.query(Notification).filter(
@@ -489,6 +519,75 @@ def create_encounter(patient_id: int, body: EncounterIn, db: Session = Depends(g
             "conclusion": enc.conclusion, "signed": enc.signed}
 
 
+@app.patch("/api/patients/{patient_id}/encounters/{encounter_id}")
+def update_encounter(patient_id: int, encounter_id: int, body: EncounterUpdateIn,
+                     db: Session = Depends(get_db),
+                     user: User = Depends(require_roles("doctor", "head", "admin"))):
+    patient = db.get(Patient, patient_id)
+    if not patient:
+        raise HTTPException(404, "Пациент не найден")
+    ensure_patient_visible(patient, user)
+    encounter = db.query(Encounter).filter(
+        Encounter.id == encounter_id, Encounter.patient_id == patient.id
+    ).first()
+    if not encounter:
+        raise HTTPException(404, "Запись о приёме не найдена")
+    if encounter.signed:
+        raise HTTPException(409, "Подписанную запись нельзя редактировать")
+    duplicate = db.query(Encounter).filter(
+        Encounter.patient_id == patient.id,
+        Encounter.visit_date == body.visit_date,
+        Encounter.id != encounter.id,
+    ).first()
+    if duplicate:
+        raise HTTPException(409, "На эту дату уже есть запись о приёме")
+
+    changed_fields = [
+        field for field, old_value, new_value in (
+            ("visit_date", encounter.visit_date, body.visit_date),
+            ("complaints", encounter.complaints, body.complaints),
+            ("conclusion", encounter.conclusion, body.conclusion),
+        ) if old_value != new_value
+    ]
+    encounter.visit_date = body.visit_date
+    encounter.complaints = body.complaints
+    encounter.conclusion = body.conclusion
+    services.audit(
+        db, user.full_name, "encounter.update", "encounter", encounter.id,
+        f"patient={patient.id}; changed_fields={','.join(changed_fields)}",
+        org=user.org,
+    )
+    db.commit()
+    db.refresh(encounter)
+    return {"id": encounter.id, "visit_date": encounter.visit_date,
+            "complaints": encounter.complaints, "draft_conclusion": encounter.draft_conclusion,
+            "conclusion": encounter.conclusion, "signed": encounter.signed}
+
+
+@app.delete("/api/patients/{patient_id}/encounters/{encounter_id}", status_code=204)
+def delete_encounter(patient_id: int, encounter_id: int, db: Session = Depends(get_db),
+                     user: User = Depends(require_roles("doctor", "head", "admin"))):
+    patient = db.get(Patient, patient_id)
+    if not patient:
+        raise HTTPException(404, "Пациент не найден")
+    ensure_patient_visible(patient, user)
+    encounter = db.query(Encounter).filter(
+        Encounter.id == encounter_id, Encounter.patient_id == patient.id
+    ).first()
+    if not encounter:
+        raise HTTPException(404, "Запись о приёме не найдена")
+    if encounter.signed:
+        raise HTTPException(409, "Подписанную запись нельзя удалить")
+
+    services.audit(
+        db, user.full_name, "encounter.delete", "encounter", encounter.id,
+        f"patient={patient.id}; visit_date={encounter.visit_date.isoformat()}", org=user.org,
+    )
+    db.delete(encounter)
+    db.commit()
+    return Response(status_code=204)
+
+
 @app.post("/api/patients/{patient_id}/therapy")
 def set_therapy(patient_id: int, body: TherapyIn, db: Session = Depends(get_db),
                 user: User = Depends(require_roles("doctor", "head"))):
@@ -513,14 +612,16 @@ def set_therapy(patient_id: int, body: TherapyIn, db: Session = Depends(get_db),
     if body.therapy_end:
         p.status = "POST_THERAPY"
         services.sync_svr_plan(db, p, body.therapy_end)
+        svr12_date = body.therapy_end + timedelta(weeks=12)
+        reminder_date = svr12_date - timedelta(days=7)
         text = ("После окончания терапии важен контроль УВО-12 "
-                f"({(body.therapy_end + timedelta(weeks=12)).isoformat()}). Мы напомним заранее.")
+                f"({svr12_date.isoformat()}). Пожалуйста, запланируйте контрольный анализ.")
         if not db.query(Notification).filter(
             Notification.patient_id == p.id,
             Notification.kind == "SVR12_REMINDER",
             Notification.text == text,
         ).first():
-            services.notify(db, p, "SVR12_REMINDER", text, date.today())
+            services.notify(db, p, "SVR12_REMINDER", text, reminder_date)
     else:
         p.status = "ON_THERAPY"
         services.cancel_pending_svr_plan(db, p)
@@ -579,6 +680,17 @@ def complete_task(task_id: int, body: CareCompleteIn, db: Session = Depends(get_
 
 
 # ---------- Коммуникации (блок 5) ----------
+@app.get("/api/notifications/status")
+def notification_delivery_status(db: Session = Depends(get_db),
+                                user: User = Depends(require_roles("doctor", "head", "nurse"))):
+    visible_ids = [p.id for p in patient_scope(db, user).all()]
+    queued = db.query(Notification).filter(
+        Notification.patient_id.in_(visible_ids), Notification.status == "QUEUED"
+    ).count()
+    return {"smtp_enabled": mailer.is_configured(),
+            "smtp_error": mailer.configuration_error(), "queued": queued}
+
+
 @app.get("/api/notifications")
 def list_notifications(patient_id: int | None = None, db: Session = Depends(get_db),
                       user: User = Depends(require_roles("doctor", "head", "nurse"))):
@@ -588,8 +700,9 @@ def list_notifications(patient_id: int | None = None, db: Session = Depends(get_
         if patient_id not in visible_ids:
             raise HTTPException(404, "Пациент не найден")
         q = q.filter(Notification.patient_id == patient_id)
-    return [{"id": n.id, "patient_id": n.patient_id, "channel": n.channel, "kind": n.kind,
-             "text": n.text, "status": n.status, "scheduled_for": n.scheduled_for}
+    return [{"id": n.id, "patient_id": n.patient_id, "channel": "email", "kind": n.kind,
+             "text": n.text, "status": n.status, "delivery_error": n.delivery_error,
+             "scheduled_for": n.scheduled_for}
             for n in q.order_by(Notification.id.desc()).limit(200).all()]
 
 
@@ -684,8 +797,10 @@ def run_daily(db: Session = Depends(get_db), user: User = Depends(require_roles(
     org = None if user.role == "admin" else user.org
     overdue = services.refresh_overdue(db, org=org)
     reminders = services.generate_reminders(db, org=org)
+    notifications_sent = services.deliver_queued_notifications(db, org=org)
     tasks = services.escalate_red_zone(db, org=org)
     services.audit(db, user.full_name, "job.run_daily", "scheduler", None,
-                   f"overdue={overdue} reminders={reminders} tasks={tasks}", org=org)
+                   f"overdue={overdue} reminders={reminders} sent={notifications_sent} tasks={tasks}", org=org)
     db.commit()
-    return {"overdue_marked": overdue, "reminders_created": reminders, "care_tasks_created": tasks}
+    return {"overdue_marked": overdue, "reminders_created": reminders,
+            "notifications_sent": notifications_sent, "care_tasks_created": tasks}

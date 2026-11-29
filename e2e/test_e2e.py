@@ -139,7 +139,7 @@ def test_full_clinical_pathway(stack: Stack, client: httpx.Client, doctor):
     payload = {
         "event_type": "Condition", "code": "B18.2",
         "patient": {"full_name": "E2E Сценариев Клинический Путь", "birth_date": "1985-03-04",
-                    "sex": "M", "phone": "+79170007001",
+                    "sex": "M", "phone": "+79170007001", "email": "e2e.patient@example.test",
                     "diagnosis_code": "B18.2", "nosology": "HCV", "fibrosis_stage": "F2",
                     "consent_notifications": True},
     }

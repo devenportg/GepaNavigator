@@ -1,4 +1,4 @@
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -37,8 +37,15 @@ class Settings(BaseSettings):
     smtp_user: str = Field(default="", max_length=200)
     smtp_password: SecretStr | None = Field(default=None, repr=False)
     smtp_starttls: bool = True
+    smtp_use_ssl: bool = False
     smtp_from: str = Field(default="noreply@gepa.local", max_length=200)
     smtp_timeout_seconds: int = Field(default=10, ge=1, le=60)
+
+    @model_validator(mode="after")
+    def validate_smtp_security(self):
+        if self.smtp_use_ssl and self.smtp_starttls:
+            raise ValueError("Выберите один режим SMTP: STARTTLS или SSL")
+        return self
 
 
 settings = Settings()

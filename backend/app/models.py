@@ -31,7 +31,6 @@ class Patient(Base):
     phone: Mapped[str] = mapped_column(String(30), nullable=True)
     email: Mapped[str] = mapped_column(String(120), nullable=True)
     consent_notifications: Mapped[bool] = mapped_column(Boolean, default=False)
-    # sms | email — email доставляется по SMTP
     preferred_channel: Mapped[str] = mapped_column(String(20), default="email")
 
     diagnosis_code: Mapped[str] = mapped_column(String(10), default="B18.2")  # МКБ-10 B18.*
@@ -107,9 +106,10 @@ class Notification(Base):
     __tablename__ = "notifications"
     id: Mapped[int] = mapped_column(primary_key=True)
     patient_id: Mapped[int] = mapped_column(ForeignKey("patients.id"), index=True)
-    channel: Mapped[str] = mapped_column(String(20), default="sms")
+    channel: Mapped[str] = mapped_column(String(20), default="email")
     kind: Mapped[str] = mapped_column(String(40))  # WELCOME|VISIT_REMINDER|LABS_REMINDER|SVR12_REMINDER|RESULT_READY
     text: Mapped[str] = mapped_column(Text)
+    delivery_error: Mapped[str | None] = mapped_column(String(300), nullable=True)
     # QUEUED|SENT|SKIPPED_NO_CONSENT|CANCELLED_NO_CONSENT|CANCELLED_SUPERSEDED|CANCELLED_PATIENT_INACTIVE
     status: Mapped[str] = mapped_column(String(25), default="QUEUED")
     scheduled_for: Mapped[date] = mapped_column(Date, default=date.today)

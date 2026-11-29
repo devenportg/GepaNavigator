@@ -37,7 +37,6 @@ export interface Patient {
   phone: string | null;
   email: string | null;
   consent_notifications: boolean;
-  preferred_channel: string;
   diagnosis_code: string;
   nosology: string;
   fibrosis_stage: string;

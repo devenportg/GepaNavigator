@@ -3,7 +3,7 @@ import type { FormEvent, ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { api, getToken, patch, post, setToken } from "./api";
 import { PatientRow, StatCard, ZoneBadge } from "./components";
-import type { Analytics, CareTask, Patient, PlanItem, User, Zone } from "./types";
+import type { Analytics, CareTask, Encounter, Patient, PlanItem, User, Zone } from "./types";
 import {
   NOTIFICATION_STATUS_LABELS,
   PLAN_STATUS_LABELS,
@@ -23,7 +23,6 @@ type NewPatientForm = {
   phone: string;
   email: string;
   consent_notifications: boolean;
-  preferred_channel: "sms" | "email";
   diagnosis_code: string;
   nosology: "HCV" | "HBV" | "HDV" | "MIXED";
   fibrosis_stage: "F0" | "F1" | "F2" | "F3" | "F4";
@@ -36,6 +35,7 @@ type NotificationItem = {
   kind: string;
   text: string;
   status: string;
+  delivery_error: string | null;
   scheduled_for: string;
 };
 type AuditItem = {
@@ -47,6 +47,7 @@ type AuditItem = {
   created_at: string;
 };
 type TherapyForm = { regimen: string; therapy_start: string; therapy_end: string };
+type EncounterEditForm = { visit_date: string; complaints: string; conclusion: string };
 type PlanItemEditForm = { title: string; due_date: string; window_days: string; reason: string };
 type CareOutcomeCode = "WILL_COME" | "REFUSED" | "NO_ANSWER" | "UNREACHABLE";
 type IconName = "brand" | "patients" | "phone" | "chart" | "bell" | "audit" | "refresh" | "logout" | "close" | "calendar" | "check" | "activity" | "plus" | "arrow" | "shield";
@@ -463,7 +464,7 @@ function Worklist({ onOpen, refreshToken, canCreate }: {
 function NewPatient({ onCreated, onCancel }: { onCreated: () => void; onCancel: () => void }) {
   const [form, setForm] = useState<NewPatientForm>({
     full_name: "", birth_date: "", sex: "", oms: "", phone: "", email: "",
-    consent_notifications: false, preferred_channel: "email", diagnosis_code: "B18.2",
+    consent_notifications: false, diagnosis_code: "B18.2",
     nosology: "HCV", fibrosis_stage: "F1", cirrhosis: false,
   });
   const [error, setError] = useState("");
@@ -495,7 +496,7 @@ function NewPatient({ onCreated, onCancel }: { onCreated: () => void; onCancel: 
           <option value="">Выберите</option><option value="F">Женский</option><option value="M">Мужской</option>
         </select></label>
         <label className="field"><span>Телефон</span><input type="tel" value={form.phone} onChange={(event) => update("phone", event.target.value)} autoComplete="tel" /></label>
-        <label className="field"><span>E-mail для напоминаний</span><input type="email" value={form.email} onChange={(event) => update("email", event.target.value)} autoComplete="email" placeholder="patient@example.ru" /></label>
+        <label className="field"><span>E-mail для уведомлений{form.consent_notifications ? " *" : ""}</span><input type="email" value={form.email} onChange={(event) => update("email", event.target.value)} autoComplete="email" placeholder="name@example.org" required={form.consent_notifications} /></label>
         <label className="field"><span>Полис ОМС</span><input value={form.oms} onChange={(event) => update("oms", event.target.value)} placeholder="16 цифр" inputMode="numeric" /></label>
       </div></div>
       <div className="form-section"><h3>Клиническая информация</h3><div className="form-grid">
@@ -508,11 +509,9 @@ function NewPatient({ onCreated, onCancel }: { onCreated: () => void; onCancel: 
         </select></label>
         <label className="field check-field"><input type="checkbox" checked={form.cirrhosis} onChange={(event) => update("cirrhosis", event.target.checked)} /><span>У пациента цирроз печени</span></label>
       </div></div>
-      <div className="form-section consent-section"><div><h3>Уведомления</h3><p>E-mail уходит по SMTP, если включён почтовый сервер; иначе сообщение ждёт в журнале.</p></div>
-        <label className="field check-field"><input type="checkbox" checked={form.consent_notifications} onChange={(event) => update("consent_notifications", event.target.checked)} /><span>Получено согласие пациента</span></label>
-        <label className="field"><span>Канал</span><select value={form.preferred_channel} disabled={!form.consent_notifications} onChange={(event) => update("preferred_channel", event.target.value as NewPatientForm["preferred_channel"])}>
-          <option value="email">E-mail (SMTP)</option><option value="sms">СМС</option>
-        </select></label>
+      <div className="form-section consent-section">
+        <h3>Уведомления</h3>
+        <label className="field check-field"><input type="checkbox" checked={form.consent_notifications} onChange={(event) => update("consent_notifications", event.target.checked)} /><span>Согласие на уведомления по e-mail</span></label>
       </div>
       <Feedback error={error} />
       <div className="form-actions"><button className="button button-quiet" type="button" onClick={onCancel}>Отмена</button>
@@ -523,6 +522,7 @@ function NewPatient({ onCreated, onCancel }: { onCreated: () => void; onCancel: 
 
 function PatientCard({ patientId, user, onClose }: { patientId: number; user: User; onClose: () => void }) {
   const [patient, setPatient] = useState<Patient | null>(null);
+  const [emailDraft, setEmailDraft] = useState("");
   const [complaints, setComplaints] = useState("");
   const [conclusion, setConclusion] = useState("");
   const [draftInstructions, setDraftInstructions] = useState("");
@@ -540,6 +540,10 @@ function PatientCard({ patientId, user, onClose }: { patientId: number; user: Us
   });
   const [therapyOpen, setTherapyOpen] = useState(false);
   const [therapyForm, setTherapyForm] = useState<TherapyForm>({ regimen: "", therapy_start: localDateInput(), therapy_end: "" });
+  const [editingEncounter, setEditingEncounter] = useState<Encounter | null>(null);
+  const [encounterEditForm, setEncounterEditForm] = useState<EncounterEditForm>({
+    visit_date: "", complaints: "", conclusion: "",
+  });
   const canEncounter = canConductEncounter(user.role);
   const canConsent = canManagePatients(user.role);
 
@@ -547,7 +551,9 @@ function PatientCard({ patientId, user, onClose }: { patientId: number; user: Us
     setError("");
     setLoading(true);
     try {
-      setPatient(await api<Patient>(`/api/patients/${patientId}`));
+      const data = await api<Patient>(`/api/patients/${patientId}`);
+      setPatient(data);
+      setEmailDraft(data.email ?? "");
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -654,7 +660,7 @@ function PatientCard({ patientId, user, onClose }: { patientId: number; user: Us
         conclusion: conclusion.trim() || null,
         draft_conclusion: draft || null,
       });
-      setMessage("Приём сохранён как неподписанный черновик. Проверьте текст перед дальнейшим использованием.");
+      setMessage("Приём сохранён.");
       await load();
     } catch (err) {
       const detail = (err as Error).message;
@@ -664,6 +670,57 @@ function PatientCard({ patientId, user, onClose }: { patientId: number; user: Us
       } else {
         setError(detail);
       }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function openEncounterEdit(visit: Encounter) {
+    setEditingEncounter(visit);
+    setEncounterEditForm({
+      visit_date: visit.visit_date.slice(0, 10),
+      complaints: visit.complaints ?? "",
+      conclusion: visit.conclusion ?? "",
+    });
+    setModalError("");
+  }
+
+  async function submitEncounterEdit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!patient || !editingEncounter) return;
+    setBusy(true);
+    setModalError("");
+    try {
+      await patch(`/api/patients/${patient.id}/encounters/${editingEncounter.id}`, {
+        visit_date: encounterEditForm.visit_date,
+        complaints: encounterEditForm.complaints.trim() || null,
+        conclusion: encounterEditForm.conclusion.trim() || null,
+      });
+      setEditingEncounter(null);
+      setMessage("Запись о приёме обновлена.");
+      await load();
+    } catch (err) {
+      setModalError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function deleteEncounter(visit: Encounter) {
+    if (!patient || visit.signed || busy) return;
+    const confirmed = window.confirm(
+      `Удалить запись о приёме от ${fmtDate(visit.visit_date)}? План наблюдения не изменится.`,
+    );
+    if (!confirmed) return;
+    setBusy(true);
+    setError("");
+    setMessage("");
+    try {
+      await api(`/api/patients/${patient.id}/encounters/${visit.id}`, { method: "DELETE" });
+      setMessage("Запись о приёме удалена.");
+      await load();
+    } catch (err) {
+      setError((err as Error).message);
     } finally {
       setBusy(false);
     }
@@ -711,6 +768,23 @@ function PatientCard({ patientId, user, onClose }: { patientId: number; user: Us
     }
   }
 
+  async function savePatientEmail(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!patient || busy) return;
+    setBusy(true);
+    setError("");
+    setMessage("");
+    try {
+      await patch(`/api/patients/${patient.id}`, { email: emailDraft.trim() || null });
+      setMessage("E-mail пациента сохранён.");
+      await load();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function toggleConsent() {
     if (!patient) return;
     setBusy(true);
@@ -719,7 +793,6 @@ function PatientCard({ patientId, user, onClose }: { patientId: number; user: Us
     try {
       await post(`/api/patients/${patient.id}/consent`, {
         consent_notifications: !patient.consent_notifications,
-        preferred_channel: patient.preferred_channel,
       });
       setMessage(patient.consent_notifications
         ? "Согласие отозвано; сообщения в очереди отменены."
@@ -765,19 +838,26 @@ function PatientCard({ patientId, user, onClose }: { patientId: number; user: Us
           <div><span>Телефон</span><b>{patient.phone ?? "Не указан"}</b></div>
           <div><span>Открытые события</span><b>{openPlanItems}</b></div>
         </div>
+        {canConsent && <form className="patient-email-editor" onSubmit={(event) => void savePatientEmail(event)}>
+          <label className="field"><span>E-mail пациента</span><input type="email" value={emailDraft}
+            onChange={(event) => setEmailDraft(event.target.value)} placeholder="name@example.org" disabled={busy} /></label>
+          {emailDraft.trim() !== (patient.email ?? "") && <button type="submit" className="button button-small button-secondary" disabled={busy}>
+            {busy ? "Сохраняем…" : "Сохранить e-mail"}
+          </button>}
+        </form>}
         {(patient.therapy_regimen || patient.svr12_achieved !== null && patient.svr12_achieved !== undefined) && <div className="therapy-summary">
           <div className="therapy-summary-icon"><Icon name="activity" /></div><div><b>Терапия и контроль</b>
             {patient.therapy_regimen && <p>{patient.therapy_regimen}{patient.therapy_start ? ` · с ${fmtDate(patient.therapy_start)}` : ""}{patient.therapy_end ? ` по ${fmtDate(patient.therapy_end)}` : ""}</p>}
             {patient.svr12_achieved !== null && patient.svr12_achieved !== undefined && <p>УВО-12: <strong>{patient.svr12_achieved ? "достигнут" : "не достигнут"}</strong></p>}
           </div>
         </div>}
-        {canConsent && <label className="consent-control"><input type="checkbox" checked={patient.consent_notifications} disabled={busy}
-          onChange={() => void toggleConsent()} /><span><b>Согласие на уведомления</b><small>{patient.consent_notifications ? `Канал: ${patient.preferred_channel === "email" ? `e-mail (${patient.email || "адрес не указан"})` : "СМС"}` : "Не получено — сообщения не ставятся в очередь"}</small></span></label>}
+        {canConsent && <label className="consent-control"><input type="checkbox" checked={patient.consent_notifications}
+          disabled={busy || (!patient.consent_notifications && !patient.email)} onChange={() => void toggleConsent()} />
+          <span><b>Уведомления по e-mail</b><small>{patient.email ?? "Сначала укажите e-mail пациента"}</small></span></label>}
         <Feedback error={error} message={message} />
 
         <section className="drawer-section">
           <div className="section-heading"><div><p className="eyebrow">Клинический маршрут</p><h3>План наблюдения</h3></div><span className="section-count">{patient.plan.length} событий</span></div>
-          <p className="section-description">Новые будущие контрольные точки после приёма — ожидаемая часть непрерывного наблюдения.</p>
           {patient.plan.length === 0 ? <div className="empty-inline">Для пациента пока нет событий плана.</div> : <div className="table-scroll plan-table-scroll"><table className="data-table plan-table">
             <thead><tr><th>Событие</th><th>Срок</th><th>Статус</th><th>Действие</th></tr></thead>
             <tbody>{patient.plan.map((item) => (
@@ -801,13 +881,12 @@ function PatientCard({ patientId, user, onClose }: { patientId: number; user: Us
 
         {canEncounter && <section className="drawer-section encounter-section">
           <div className="section-heading"><div><p className="eyebrow">Рабочее место врача</p><h3>Запись о приёме</h3></div><span className="unsigned-tag">Без электронной подписи</span></div>
-          <p className="section-description">Сохранение приёма не завершает лечение. После записи планировщик сохранит следующий цикл наблюдения.</p>
-          {encounterSavedToday && <div className="notice notice-success"><Icon name="check" /><span><b>Приём за сегодня уже сохранён.</b><small>Повторная запись отключена, чтобы не сдвигать будущий план.</small></span></div>}
+          {encounterSavedToday && <div className="notice notice-success"><Icon name="check" /><span>Приём за сегодня уже сохранён.</span></div>}
           <label className="field"><span>Жалобы и данные осмотра</span><textarea placeholder="Кратко зафиксируйте жалобы и факты осмотра…" value={complaints} onChange={(event) => setComplaints(event.target.value)} disabled={busy || encounterSavedToday} /></label>
           <label className="field"><span>Инструкция для оформления (необязательно)</span><textarea rows={2} maxLength={2000}
             placeholder="Например: оформить кратко, отдельными разделами…" value={draftInstructions}
             onChange={(event) => setDraftInstructions(event.target.value)} disabled={busy || encounterSavedToday} /></label>
-          <p className="field-hint">YandexGPT отключён по умолчанию. При включённой интеграции жалобы, инструкция, код диагноза и ближайший пункт плана отправляются в Yandex Cloud. Используйте только синтетические данные; не вводите ФИО, контакты и номера документов.</p>
+          <p className="field-hint">AI-черновик требует проверки врача. Используйте только тестовые данные.</p>
           <label className="field"><span>Заключение врача — проверьте и отредактируйте</span><textarea className="conclusion-editor"
             placeholder="Введите заключение вручную…" value={conclusion}
             onChange={(event) => setConclusion(event.target.value)} disabled={busy || encounterSavedToday} maxLength={12000} /></label>
@@ -827,13 +906,38 @@ function PatientCard({ patientId, user, onClose }: { patientId: number; user: Us
         {patient.encounters && patient.encounters.length > 0 && <section className="drawer-section history-section">
           <div className="section-heading"><div><p className="eyebrow">Хронология</p><h3>История приёмов</h3></div><span className="section-count">{patient.encounters.length}</span></div>
           <div className="timeline">{patient.encounters.map((visit) => <article key={visit.id} className="timeline-item">
-            <span className="timeline-dot" /><div><time>{fmtDate(visit.visit_date)}</time>
-              {visit.draft_conclusion && <div className="history-conclusion history-source"><b>Исходный черновик</b><p>{visit.draft_conclusion}</p></div>}
-              <div className="history-conclusion"><b>Заключение врача</b><p>{visit.conclusion ?? "Не заполнено"}</p></div>
-              {!visit.signed && <span className="unsigned-tag">Черновик · не подписан</span>}</div>
+            <span className="timeline-dot" /><div className="timeline-content">
+              <div className="timeline-header"><time>{fmtDate(visit.visit_date)}</time>
+                {!visit.signed && canEncounter && <div className="timeline-actions">
+                  <button type="button" className="button button-small button-quiet" disabled={busy}
+                    aria-label={`Редактировать приём от ${fmtDate(visit.visit_date)}`} onClick={() => openEncounterEdit(visit)}>Изменить</button>
+                  <button type="button" className="button button-small button-quiet button-danger-quiet" disabled={busy}
+                    aria-label={`Удалить приём от ${fmtDate(visit.visit_date)}`} onClick={() => void deleteEncounter(visit)}>Удалить</button>
+                </div>}
+              </div>
+              {visit.complaints && <div className="history-conclusion"><b>Жалобы и осмотр</b><p>{visit.complaints}</p></div>}
+              {visit.conclusion && <div className="history-conclusion"><b>Заключение врача</b><p>{visit.conclusion}</p></div>}
+              {visit.draft_conclusion && <details className="history-source"><summary>Исходный черновик</summary><p>{visit.draft_conclusion}</p></details>}
+              {visit.signed && <span className="unsigned-tag">Подписан</span>}
+            </div>
           </article>)}</div>
         </section>}
       </aside>
+
+      {editingEncounter && <Modal title="Редактировать приём" onClose={() => setEditingEncounter(null)} busy={busy}>
+        <form className="modal-form" onSubmit={submitEncounterEdit}>
+          <label className="field"><span>Дата приёма</span><input data-autofocus type="date" max={localDateInput()}
+            value={encounterEditForm.visit_date} disabled={busy}
+            onChange={(event) => setEncounterEditForm((current) => ({ ...current, visit_date: event.target.value }))} required /></label>
+          <label className="field"><span>Жалобы и осмотр</span><textarea value={encounterEditForm.complaints} disabled={busy} maxLength={10000}
+            onChange={(event) => setEncounterEditForm((current) => ({ ...current, complaints: event.target.value }))} /></label>
+          <label className="field"><span>Заключение врача</span><textarea value={encounterEditForm.conclusion} disabled={busy} maxLength={12000}
+            onChange={(event) => setEncounterEditForm((current) => ({ ...current, conclusion: event.target.value }))} /></label>
+          <Feedback error={modalError} />
+          <div className="modal-actions"><button type="button" className="button button-quiet" onClick={() => setEditingEncounter(null)} disabled={busy}>Отмена</button>
+            <button className="button button-primary" type="submit" disabled={busy}>{busy ? "Сохраняем…" : "Сохранить"}</button></div>
+        </form>
+      </Modal>}
 
       {planEditItem && <Modal title="Редактировать событие плана"
         description="Изменения доступны только для будущих запланированных событий и будут записаны в журнал аудита."
@@ -1023,13 +1127,21 @@ function AnalyticsView({ refreshToken }: { refreshToken: number }) {
 
 function Notifications({ refreshToken }: { refreshToken: number }) {
   const [items, setItems] = useState<NotificationItem[]>([]);
+  const [smtpEnabled, setSmtpEnabled] = useState(false);
+  const [smtpError, setSmtpError] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const load = useCallback(async () => {
     setError("");
     setLoading(true);
     try {
-      setItems(await api<NotificationItem[]>("/api/notifications"));
+      const [notifications, status] = await Promise.all([
+        api<NotificationItem[]>("/api/notifications"),
+        api<{ smtp_enabled: boolean; smtp_error: string | null }>("/api/notifications/status"),
+      ]);
+      setItems(notifications);
+      setSmtpEnabled(status.smtp_enabled);
+      setSmtpError(status.smtp_error ?? "");
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -1039,14 +1151,17 @@ function Notifications({ refreshToken }: { refreshToken: number }) {
   useEffect(() => { void load(); }, [load, refreshToken]);
   return (
     <section className="page-section">
-      <PageHeading eyebrow="Коммуникации" title="Уведомления"  />
-      <div className="notice notice-info"><Icon name="bell" /><span><b>Канал доставки — e-mail по SMTP</b><small>Если почтовый сервер не настроен, сообщение остаётся в журнале со статусом «В очереди»; СМС и Госуслуги не используются.</small></span></div>
+      <PageHeading eyebrow="Почта" title="Уведомления" />
+      <div className={`smtp-indicator ${smtpEnabled ? "smtp-ready" : "smtp-off"}`} role="status">
+        SMTP {smtpEnabled ? "включён" : "не настроен"}{!smtpEnabled && smtpError ? ` · ${smtpError}` : ""}
+      </div>
       <Feedback error={error} />
       <div className="table-card"><div className="table-card-heading"><div><h2>Журнал сообщений</h2><p>{loading ? "Загружаем…" : `${items.length} записей`}</p></div><button className="button button-secondary" onClick={() => void load()} disabled={loading}><Icon name="refresh" />Обновить</button></div>
         {loading && items.length === 0 ? <div className="empty-state"><span className="loading-spinner" />Загружаем журнал…</div> : items.length === 0 ? <div className="empty-state"><span className="empty-icon"><Icon name="bell" /></span><b>Пока нет сообщений</b><span>Записи появятся при создании плана и выполнении дневного пересчёта.</span></div> :
-          <div className="table-scroll"><table className="data-table"><thead><tr><th>Пациент</th><th>Дата</th><th>Тип</th><th>Канал</th><th>Статус</th><th>Текст</th></tr></thead>
-            <tbody>{items.map((item) => <tr key={item.id}><td>№ {item.patient_id}</td><td>{fmtDate(item.scheduled_for)}</td><td>{item.kind}</td><td>{item.channel === "email" ? "e-mail (SMTP)" : "СМС"}</td>
-              <td><span className={`plan-status notification-status notification-${item.status.toLowerCase()}`}>{NOTIFICATION_STATUS_LABELS[item.status] ?? item.status}</span></td><td className="notification-text">{item.text}</td></tr>)}</tbody>
+          <div className="table-scroll"><table className="data-table"><thead><tr><th>Пациент</th><th>Дата</th><th>Тип</th><th>Доставка</th><th>Статус</th><th>Текст</th></tr></thead>
+            <tbody>{items.map((item) => <tr key={item.id}><td>№ {item.patient_id}</td><td>{fmtDate(item.scheduled_for)}</td><td>{item.kind}</td><td>SMTP</td>
+              <td><span className={`plan-status notification-status notification-${item.status.toLowerCase()}`}>{NOTIFICATION_STATUS_LABELS[item.status] ?? item.status}</span>
+                {item.delivery_error && <span className="table-subline">{item.delivery_error}</span>}</td><td className="notification-text">{item.text}</td></tr>)}</tbody>
           </table></div>}
       </div>
     </section>

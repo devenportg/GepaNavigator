@@ -11,7 +11,7 @@ from app.security import hash_password
 from tests.conftest import login
 
 PATIENT = {
-    "full_name": "Тестов Тест Тестович", "birth_date": "1990-05-10", "sex": "M", "oms": "1600000000999901", "phone": "+79170009901",
+    "full_name": "Тестов Тест Тестович", "birth_date": "1990-05-10", "sex": "M", "oms": "1600000000999901", "phone": "+79170009901", "email": "patient@example.org",
     "consent_notifications": True, "diagnosis_code": "B18.2",
     "nosology": "HCV", "fibrosis_stage": "F2", "cirrhosis": False,
 }
@@ -90,6 +90,74 @@ def test_complete_plan_item_and_encounter_flow(client, doctor):
     assert r.json()["draft_conclusion"] == draft
     detail = client.get(f"/api/patients/{pid}", headers=doctor).json()
     assert any(i["kind"] == "VISIT" and i["status"] == "PLANNED" for i in detail["plan"])  # следующий визит +6 мес
+
+
+def test_encounter_history_can_be_edited_and_deleted_with_audit(client, doctor):
+    patient = client.post("/api/patients", json=dict(
+        PATIENT, full_name="История Приёмов Пациент",
+        oms="1600000000999981", consent_notifications=False,
+    ), headers=doctor).json()
+    endpoint = f"/api/patients/{patient['id']}/encounters"
+    created = client.post(endpoint, json={
+        "complaints": "  Первичные жалобы  ", "conclusion": "  План обследования  ",
+        "complete_visit_item": False,
+    }, headers=doctor)
+    assert created.status_code == 201, created.text
+    encounter_id = created.json()["id"]
+
+    changed = client.patch(f"{endpoint}/{encounter_id}", json={
+        "visit_date": date.today().isoformat(),
+        "complaints": "Уточнённые жалобы", "conclusion": "Обновлённый план",
+    }, headers=doctor)
+    assert changed.status_code == 200, changed.text
+    assert changed.json()["complaints"] == "Уточнённые жалобы"
+    assert changed.json()["conclusion"] == "Обновлённый план"
+
+    assert client.delete(f"{endpoint}/{encounter_id}", headers=doctor).status_code == 204
+    assert client.delete(f"{endpoint}/{encounter_id}", headers=doctor).status_code == 404
+    db = SessionLocal()
+    try:
+        actions = db.query(AuditLog.action).filter(
+            AuditLog.entity == "encounter", AuditLog.entity_id == encounter_id
+        ).all()
+        assert {row[0] for row in actions} == {"encounter.update", "encounter.delete"}
+    finally:
+        db.close()
+
+
+def test_signed_encounter_cannot_be_changed(client, doctor):
+    patient = client.post("/api/patients", json=dict(
+        PATIENT, full_name="Подписанный Приём Пациент",
+        oms="1600000000999982", consent_notifications=False,
+    ), headers=doctor).json()
+    endpoint = f"/api/patients/{patient['id']}/encounters"
+    created = client.post(endpoint, json={"complete_visit_item": False}, headers=doctor)
+    assert created.status_code == 201
+    encounter_id = created.json()["id"]
+    db = SessionLocal()
+    try:
+        encounter = db.get(main.Encounter, encounter_id)
+        encounter.signed = True
+        db.commit()
+    finally:
+        db.close()
+    payload = {"visit_date": date.today().isoformat(), "complaints": "Изменено"}
+    assert client.patch(f"{endpoint}/{encounter_id}", json=payload, headers=doctor).status_code == 409
+    assert client.delete(f"{endpoint}/{encounter_id}", headers=doctor).status_code == 409
+
+
+def test_email_can_be_added_before_opt_in_and_invalid_addresses_are_rejected(client, doctor, nurse):
+    patient = client.post("/api/patients", json=dict(
+        PATIENT, full_name="Адрес Почты Добавлен",
+        oms="1600000000999983", email=None, consent_notifications=False,
+    ), headers=doctor).json()
+    endpoint = f"/api/patients/{patient['id']}"
+    assert client.patch(endpoint, json={"email": "broken-address"}, headers=doctor).status_code == 422
+    saved = client.patch(endpoint, json={"email": "new.patient@example.org"}, headers=nurse)
+    assert saved.status_code == 200 and saved.json()["email"] == "new.patient@example.org"
+    assert client.post(f"{endpoint}/consent", json={"consent_notifications": True},
+                       headers=doctor).status_code == 200
+    assert client.patch(endpoint, json={"consent_notifications": True}, headers=doctor).status_code == 200
 
 
 def test_future_plan_item_can_be_edited_with_audited_reason(client, doctor, nurse):
@@ -346,7 +414,12 @@ def test_therapy_end_creates_svr12_idempotently_and_validates_dates(client, doct
     assert r.status_code == 200
     assert r.json()["status"] == "POST_THERAPY"
     svr = next(i for i in r.json()["plan"] if i["kind"] == "SVR12")
-    assert svr["due_date"] == (end + timedelta(weeks=12)).isoformat()
+    svr_date = end + timedelta(weeks=12)
+    assert svr["due_date"] == svr_date.isoformat()
+    notices = client.get(f"/api/notifications?patient_id={pid}", headers=doctor).json()
+    svr_notice = next(n for n in notices if n["kind"] == "SVR12_REMINDER")
+    assert svr_notice["scheduled_for"] == (svr_date - timedelta(days=7)).isoformat()
+    assert svr_notice["status"] == "QUEUED"
 
     repeated = client.post(f"/api/patients/{pid}/therapy", json=therapy, headers=doctor)
     assert repeated.status_code == 200
@@ -402,6 +475,44 @@ def test_non_trigger_event_ignored(client):
     assert r.status_code == 200 and r.json()["enrolled"] is False
 
 
+def test_smtp_retries_queued_email_and_reports_auth_configuration(client, doctor, monkeypatch):
+    from pydantic import SecretStr
+
+    monkeypatch.setattr(main.settings, "smtp_enabled", True)
+    monkeypatch.setattr(main.settings, "smtp_host", "smtp.example.org")
+    monkeypatch.setattr(main.settings, "smtp_from", "noreply@example.org")
+    monkeypatch.setattr(main.settings, "smtp_user", "mailer")
+    monkeypatch.setattr(main.settings, "smtp_password", SecretStr(""))
+    status = client.get("/api/notifications/status", headers=doctor).json()
+    assert status["smtp_enabled"] is False
+    assert "требуется пароль" in status["smtp_error"]
+
+    monkeypatch.setattr(main.settings, "smtp_user", "")
+    target_email = "smtp.retry@example.org"
+    outcomes = iter([(False, "Временная ошибка сервера"), (True, None)])
+
+    def fake_send_email(to_email, *_args):
+        return next(outcomes) if to_email == target_email else (False, "Другой адрес")
+
+    monkeypatch.setattr(main.mailer, "send_email", fake_send_email)
+    patient = client.post("/api/patients", json=dict(
+        PATIENT, full_name="Повтор SMTP Пациент", oms="1600000000999984", email=target_email,
+    ), headers=doctor).json()
+    notes = client.get(f"/api/notifications?patient_id={patient['id']}", headers=doctor).json()
+    welcome = next(note for note in notes if note["kind"] == "WELCOME")
+    assert welcome["status"] == "QUEUED"
+    assert welcome["delivery_error"] == "Временная ошибка сервера"
+
+    db = SessionLocal()
+    try:
+        assert main.services.deliver_queued_notifications(db) == 1
+    finally:
+        db.close()
+    notes = client.get(f"/api/notifications?patient_id={patient['id']}", headers=doctor).json()
+    welcome = next(note for note in notes if note["kind"] == "WELCOME")
+    assert welcome["status"] == "SENT" and welcome["delivery_error"] is None
+
+
 def test_notifications_respect_consent(client, doctor):
     body = dict(PATIENT, full_name="Без Согласия Пациентович",
                 oms="1600000000999905", consent_notifications=False)
@@ -423,7 +534,7 @@ def test_notifications_are_opt_in_and_revocation_cancels_queued(client, doctor):
                     oms="1600000000999911", consent_notifications=True)
     created = client.post("/api/patients", json=opted_in, headers=doctor).json()
     assert client.post(f"/api/patients/{created['id']}/consent",
-                       json={"consent_notifications": False, "preferred_channel": "sms"},
+                       json={"consent_notifications": False},
                        headers=doctor).status_code == 200
     notes = client.get(f"/api/notifications?patient_id={created['id']}", headers=doctor).json()
     assert notes and all(n["status"] == "CANCELLED_NO_CONSENT" for n in notes)
@@ -487,7 +598,7 @@ def test_daily_reminders_are_deduplicated_and_respect_new_consent(client, doctor
     assert len(visit_notes) == 1 and visit_notes[0]["status"] == "SKIPPED_NO_CONSENT"
 
     assert client.post(f"/api/patients/{patient['id']}/consent",
-                       json={"consent_notifications": True, "preferred_channel": "sms"},
+                       json={"consent_notifications": True},
                        headers=doctor).status_code == 200
     client.post("/api/jobs/run-daily", headers=head).raise_for_status()
     notes = client.get(f"/api/notifications?patient_id={patient['id']}", headers=doctor).json()

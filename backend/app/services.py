@@ -124,7 +124,7 @@ def patient_dict(db: Session, p: Patient, today: date | None = None) -> dict:
     return {
         "id": p.id, "full_name": p.full_name, "birth_date": p.birth_date, "sex": p.sex,
         "oms": p.oms, "phone": p.phone, "email": p.email,
-        "consent_notifications": p.consent_notifications, "preferred_channel": p.preferred_channel,
+        "consent_notifications": p.consent_notifications,
         "diagnosis_code": p.diagnosis_code, "nosology": p.nosology, "fibrosis_stage": p.fibrosis_stage,
         "cirrhosis": p.cirrhosis, "genotype": p.genotype, "viral_load": p.viral_load,
         "status": p.status, "enrollment_trigger": p.enrollment_trigger, "enrolled_at": p.enrolled_at,
@@ -138,19 +138,69 @@ def patient_dict(db: Session, p: Patient, today: date | None = None) -> dict:
     }
 
 
+def _deliver(notification: Notification, patient: Patient) -> bool:
+    """Try one SMTP delivery; leave transient failures queued for a later retry."""
+    if not patient.email or not patient.consent_notifications:
+        return False
+    if not mailer.is_configured():
+        notification.delivery_error = mailer.configuration_error()
+        return False
+    sent, error = mailer.send_email(
+        patient.email, "ГепаНавигатор: напоминание", notification.text
+    )
+    if sent:
+        notification.status = "SENT"
+        notification.delivery_error = None
+        return True
+    notification.status = "QUEUED"
+    notification.delivery_error = error or "Не удалось отправить письмо"
+    return False
+
+
 def notify(db: Session, patient: Patient, kind: str, text: str, when: date | None = None) -> Notification:
-    """Поставить уведомление в журнал и, если это e-mail и SMTP включён, отправить письмо."""
-    status = "QUEUED" if patient.consent_notifications else "SKIPPED_NO_CONSENT"
-    n = Notification(patient_id=patient.id, channel=patient.preferred_channel, kind=kind,
-                     text=text, status=status, scheduled_for=when or date.today())
-    if status == "QUEUED" and patient.preferred_channel == "email":
-        sent, error = mailer.send_email(patient.email, "ГепаНавигатор: напоминание", text)
-        if sent:
-            n.status = "SENT"
-        elif error:
-            n.status = "QUEUED"  # остаётся в очереди; причина видна в логах
-    db.add(n)
-    return n
+    """Record a notice and send it by SMTP when consent and configuration allow."""
+    if not patient.consent_notifications:
+        status = "SKIPPED_NO_CONSENT"
+    elif not patient.email:
+        status = "SKIPPED_NO_EMAIL"
+    else:
+        status = "QUEUED"
+    scheduled_for = when or date.today()
+    notification = Notification(
+        patient_id=patient.id, channel="email", kind=kind, text=text,
+        status=status, scheduled_for=scheduled_for,
+    )
+    if status == "QUEUED" and scheduled_for <= date.today():
+        _deliver(notification, patient)
+    db.add(notification)
+    return notification
+
+
+def deliver_queued_notifications(
+    db: Session, org: str | None = None, today: date | None = None
+) -> int:
+    """Send due queued e-mail notices and retry transient failures."""
+    if not mailer.is_configured():
+        return 0
+    today = today or date.today()
+    query = db.query(Notification).filter(
+        Notification.status == "QUEUED", Notification.scheduled_for <= today
+    )
+    if org:
+        query = query.join(Patient).filter(Patient.org == org)
+    sent_count = 0
+    for notification in query.order_by(Notification.id).all():
+        patient = db.get(Patient, notification.patient_id)
+        if not patient or not patient.consent_notifications:
+            notification.status = "CANCELLED_NO_CONSENT"
+            continue
+        if not patient.email:
+            notification.status = "SKIPPED_NO_EMAIL"
+            notification.delivery_error = "Адрес e-mail не указан"
+            continue
+        sent_count += int(_deliver(notification, patient))
+    db.commit()
+    return sent_count
 
 
 def escalate_red_zone(db: Session, today: date | None = None, org: str | None = None) -> int:
@@ -206,10 +256,17 @@ def generate_reminders(db: Session, today: date | None = None, org: str | None =
             Notification.patient_id == patient.id, Notification.kind == kind,
             Notification.scheduled_for == today).first()
         if dup:
-            if patient.consent_notifications and dup.status in ("SKIPPED_NO_CONSENT", "CANCELLED_NO_CONSENT"):
-                dup.status = "QUEUED"
-                dup.channel = patient.preferred_channel
-                created += 1
+            if patient.consent_notifications and dup.status in (
+                "SKIPPED_NO_CONSENT", "CANCELLED_NO_CONSENT", "SKIPPED_NO_EMAIL"
+            ):
+                if patient.email:
+                    dup.status = "QUEUED"
+                    dup.channel = "email"
+                    dup.delivery_error = None
+                    created += 1
+                else:
+                    dup.status = "SKIPPED_NO_EMAIL"
+                    dup.delivery_error = "Адрес e-mail не указан"
             continue
         notify(db, patient, kind,
                f"Напоминание ГепаНавигатора: {item.title} — запланировано на {item.due_date.isoformat()}. "

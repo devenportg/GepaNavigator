@@ -25,7 +25,8 @@ export const PLAN_STATUS_LABELS: Record<string, string> = {
 export const NOTIFICATION_STATUS_LABELS: Record<string, string> = {
   QUEUED: "В очереди",
   SENT: "Отправлено",
-  SKIPPED_NO_CONSENT: "Не отправлено: нет согласия",
+  SKIPPED_NO_CONSENT: "Нет согласия",
+  SKIPPED_NO_EMAIL: "Нет e-mail",
   CANCELLED_NO_CONSENT: "Отменено: согласие отозвано",
   CANCELLED_SUPERSEDED: "Отменено: дата терапии изменена",
   CANCELLED_PATIENT_INACTIVE: "Отменено: наблюдение закрыто",

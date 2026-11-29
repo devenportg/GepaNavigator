@@ -5,7 +5,6 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-Channel = Literal["sms", "email"]
 Nosology = Literal["HCV", "HBV", "HDV", "MIXED"]
 FibrosisStage = Literal["F0", "F1", "F2", "F3", "F4"]
 PatientStatus = Literal["ACTIVE", "ON_THERAPY", "POST_THERAPY", "DISCHARGED", "DECEASED"]
@@ -39,7 +38,6 @@ class PatientIn(BaseModel):
     email: str | None = Field(default=None, max_length=120)
     # Opt-in: не предполагаем согласие, если его явно не передали.
     consent_notifications: bool = False
-    preferred_channel: Channel = "email"
     diagnosis_code: str = Field(default="B18.2", min_length=3, max_length=10)
     nosology: Nosology = "HCV"
     fibrosis_stage: FibrosisStage = "F1"
@@ -65,6 +63,22 @@ class PatientIn(BaseModel):
         if len(digits) != 16:
             raise ValueError("Номер полиса ОМС должен содержать 16 цифр")
         return digits
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def clean_email(cls, value: str | None) -> str | None:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        value = str(value).strip()
+        if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", value):
+            raise ValueError("Укажите корректный e-mail")
+        return value
+
+    @model_validator(mode="after")
+    def consent_requires_email(self):
+        if self.consent_notifications and not self.email:
+            raise ValueError("Для e-mail-уведомлений укажите адрес пациента")
+        return self
 
     @field_validator("phone", "genotype", "viral_load", "enrollment_trigger", mode="before")
     @classmethod
@@ -98,9 +112,18 @@ class PatientPatch(BaseModel):
     phone: str | None = Field(default=None, max_length=30)
     email: str | None = Field(default=None, max_length=120)
     consent_notifications: bool | None = None
-    preferred_channel: Channel | None = None
     status: PatientStatus | None = None
     discharge_reason: str | None = Field(default=None, max_length=200)
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def clean_email(cls, value: str | None) -> str | None:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        value = str(value).strip()
+        if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", value):
+            raise ValueError("Укажите корректный e-mail")
+        return value
 
     @field_validator("discharge_reason")
     @classmethod
@@ -172,6 +195,26 @@ class EncounterIn(BaseModel):
         return value.strip() or None
 
 
+class EncounterUpdateIn(BaseModel):
+    visit_date: date
+    complaints: str | None = Field(default=None, max_length=10000)
+    conclusion: str | None = Field(default=None, max_length=12000)
+
+    @field_validator("visit_date")
+    @classmethod
+    def visit_date_is_not_in_future(cls, value: date) -> date:
+        if value > date.today():
+            raise ValueError("Дата приёма не может быть в будущем")
+        return value
+
+    @field_validator("complaints", "conclusion")
+    @classmethod
+    def strip_editable_text(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return value.strip() or None
+
+
 class TherapyIn(BaseModel):
     regimen: str = Field(min_length=1, max_length=200)
     therapy_start: date
@@ -204,7 +247,6 @@ class CareCompleteIn(BaseModel):
 
 class ConsentIn(BaseModel):
     consent_notifications: bool
-    preferred_channel: Channel = "email"
 
 
 class GisEventIn(BaseModel):
